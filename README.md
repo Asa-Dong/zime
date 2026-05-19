@@ -1,5 +1,7 @@
 # Zime
 
+This project was generated with Codex.
+
 [中文说明](README.zh-CN.md)
 
 Zime is a personal Zig input method for Debian 13 + GNOME + Wayland. It is an

@@ -1,5 +1,7 @@
 # Zime
 
+这个项目由 Codex 生成。
+
 [English](README.md)
 
 Zime 是一款为个人本机环境定制的中文输入法：
