@@ -43,8 +43,26 @@ const Request = struct {
     hotwords: ?[]const u8 = null,
 };
 
+const SpinLock = struct {
+    locked: std.atomic.Value(bool) = .init(false),
+
+    fn lock(self: *SpinLock) void {
+        while (self.locked.swap(true, .acquire)) {
+            while (self.locked.load(.monotonic)) {
+                std.Thread.yield() catch {};
+            }
+        }
+    }
+
+    fn unlock(self: *SpinLock) void {
+        self.locked.store(false, .release);
+    }
+};
+
 const Service = struct {
     allocator: std.mem.Allocator,
+    state_mutex: SpinLock = .{},
+    recognition_mutex: SpinLock = .{},
     socket_path: [:0]u8,
     model_dir: [:0]u8,
     punct_model_dir: [:0]u8,
@@ -63,6 +81,7 @@ const Service = struct {
     max_seconds: u32,
     recognizer: ?*const c.SherpaOnnxOfflineRecognizer = null,
     punctuator: ?*const c.SherpaOnnxOfflinePunctuation = null,
+    model_loaded: std.atomic.Value(bool) = .init(false),
     recording_pid: c.pid_t = 0,
     recording_path: ?[:0]u8 = null,
 
@@ -71,6 +90,7 @@ const Service = struct {
         if (self.recognizer) |recognizer| {
             c.SherpaOnnxDestroyOfflineRecognizer(recognizer);
             self.recognizer = null;
+            self.model_loaded.store(false, .release);
         }
         if (self.punctuator) |punctuator| {
             c.SherpaOnnxDestroyOfflinePunctuation(punctuator);
@@ -98,10 +118,16 @@ const Service = struct {
         while (true) {
             const client_fd = c.accept(fd, null, null);
             if (client_fd < 0) continue;
-            self.handleClient(@intCast(client_fd)) catch |err| {
-                std.log.warn("client handling failed: {s}", .{@errorName(err)});
+            const owned_fd: c_int = @intCast(client_fd);
+            const thread = std.Thread.spawn(.{}, handleClientThread, .{ self, owned_fd }) catch |err| {
+                std.log.warn("failed to spawn client handler: {s}", .{@errorName(err)});
+                self.handleClient(owned_fd) catch |handle_err| {
+                    std.log.warn("client handling failed: {s}", .{@errorName(handle_err)});
+                };
+                _ = c.close(owned_fd);
+                continue;
             };
-            _ = c.close(client_fd);
+            thread.detach();
         }
     }
 
@@ -136,8 +162,8 @@ const Service = struct {
             try writeEvent(fd, "cancelled", request_id, .{});
         } else if (std.mem.eql(u8, cmd, "status")) {
             try writeEvent(fd, "status", request_id, .{
-                .recording = self.recording_pid != 0,
-                .model_loaded = self.recognizer != null,
+                .recording = self.isRecording(),
+                .model_loaded = self.model_loaded.load(.acquire),
             });
         } else {
             try writeEvent(fd, "error", request_id, .{ .message = "unknown command" });
@@ -145,12 +171,14 @@ const Service = struct {
     }
 
     fn startRecording(self: *Service) !void {
-        if (self.recording_pid != 0) return error.RecordingAlreadyActive;
-
         const path = try makeRecordingPath(self.allocator);
         errdefer self.allocator.free(path);
         const max_arg = try std.fmt.allocPrintSentinel(self.allocator, "{d}s", .{self.max_seconds}, 0);
         defer self.allocator.free(max_arg);
+
+        self.state_mutex.lock();
+        defer self.state_mutex.unlock();
+        if (self.recording_pid != 0) return error.RecordingAlreadyActive;
 
         const pid = c.fork();
         if (pid < 0) return error.ForkFailed;
@@ -164,23 +192,37 @@ const Service = struct {
     }
 
     fn stopAndRecognize(self: *Service, hotwords: []const u8) ![]u8 {
-        if (self.recording_pid == 0) return error.NoActiveRecording;
+        self.state_mutex.lock();
+        if (self.recording_pid == 0) {
+            self.state_mutex.unlock();
+            return error.NoActiveRecording;
+        }
 
-        const path = self.recording_path orelse return error.NoRecordingPath;
+        const path = self.recording_path orelse {
+            self.state_mutex.unlock();
+            return error.NoRecordingPath;
+        };
         const pid = self.recording_pid;
         self.recording_pid = 0;
         self.recording_path = null;
-        defer self.allocator.free(path);
-        defer _ = c.unlink(path.ptr);
 
         _ = c.kill(pid, c.SIGINT);
         var status: c_int = 0;
         _ = c.waitpid(pid, &status, 0);
+        self.state_mutex.unlock();
 
+        defer self.allocator.free(path);
+        defer _ = c.unlink(path.ptr);
+
+        self.recognition_mutex.lock();
+        defer self.recognition_mutex.unlock();
         return self.recognizeFile(path, hotwords);
     }
 
     fn cancelRecording(self: *Service) void {
+        self.state_mutex.lock();
+        defer self.state_mutex.unlock();
+
         if (self.recording_pid != 0) {
             _ = c.kill(self.recording_pid, c.SIGINT);
             var status: c_int = 0;
@@ -192,6 +234,12 @@ const Service = struct {
             self.allocator.free(path);
             self.recording_path = null;
         }
+    }
+
+    fn isRecording(self: *Service) bool {
+        self.state_mutex.lock();
+        defer self.state_mutex.unlock();
+        return self.recording_pid != 0;
     }
 
     fn modelPath(self: *Service, relative: []const u8) ![:0]u8 {
@@ -350,6 +398,7 @@ const Service = struct {
 
         const recognizer = c.SherpaOnnxCreateOfflineRecognizer(&config) orelse return error.CreateRecognizerFailed;
         self.recognizer = recognizer;
+        self.model_loaded.store(true, .release);
         return recognizer;
     }
 
@@ -480,6 +529,13 @@ const Service = struct {
         return error.SelfTestWaveMissing;
     }
 };
+
+fn handleClientThread(service: *Service, fd: c_int) void {
+    defer _ = c.close(fd);
+    service.handleClient(fd) catch |err| {
+        std.log.warn("client handling failed: {s}", .{@errorName(err)});
+    };
+}
 
 pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.c_allocator;
@@ -1040,7 +1096,14 @@ fn cleanOllamaCorrectionResponse(allocator: std.mem.Allocator, raw: []const u8, 
     }
 
     const prefixes = [_][]const u8{
-        "输出：", "输出:", "纠正结果：", "纠正结果:", "纠正后的句子：", "纠正后的句子:", "正确句子：", "正确句子:",
+        "输出：",
+        "输出:",
+        "纠正结果：",
+        "纠正结果:",
+        "纠正后的句子：",
+        "纠正后的句子:",
+        "正确句子：",
+        "正确句子:",
     };
     for (prefixes) |prefix| {
         if (std.mem.startsWith(u8, text, prefix)) {

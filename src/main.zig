@@ -75,6 +75,7 @@ const VoiceWorkerInput = struct {
 
 const VoiceIdleResult = struct {
     engine: ?*c.IBusEngine,
+    request_id: u64,
     text: ?[:0]u8 = null,
     message: ?[:0]u8 = null,
 };
@@ -584,7 +585,10 @@ fn voiceStopWorker(input: *VoiceWorkerInput) void {
         allocator.destroy(input);
         return;
     };
-    result.* = .{ .engine = input.engine };
+    result.* = .{
+        .engine = input.engine,
+        .request_id = input.request_id,
+    };
 
     var reply = sendVoiceCommandWithHotwords(allocator, "stop", input.request_id, input.hotwords) catch |err| {
         result.message = std.fmt.allocPrintSentinel(allocator, "Voice error: {s}", .{@errorName(err)}, 0) catch null;
@@ -612,15 +616,16 @@ fn voiceStopWorker(input: *VoiceWorkerInput) void {
 
 fn onVoiceResultIdle(data: c.gpointer) callconv(.c) c.gboolean {
     const result: *VoiceIdleResult = @ptrCast(@alignCast(data));
+    const state = stateFromEngine(result.engine) orelse return gfalse;
+    if (state.voice_request_id != result.request_id) return gfalse;
+
     if (result.text) |text| {
         if (text.len > 0) {
             const ibus_text = c.ibus_text_new_from_string(text.ptr);
             if (ibus_text != null) {
                 c.ibus_engine_commit_text(result.engine, ibus_text);
             }
-            if (stateFromEngine(result.engine)) |state| {
-                replaceStateText(&state.recent_commit_text, std.mem.span(text.ptr));
-            }
+            replaceStateText(&state.recent_commit_text, std.mem.span(text.ptr));
         }
         c.ibus_engine_hide_auxiliary_text(result.engine);
     } else if (result.message) |message| {
@@ -790,11 +795,15 @@ fn refreshEngine(engine: ?*c.IBusEngine, state: *EngineState) void {
         hideAll(engine);
         return;
     }
-    if (rime_api.*.get_context.?(state.session_id, &context) == 0 or context.composition.length == 0) {
+    if (rime_api.*.get_context.?(state.session_id, &context) == 0) {
         hideAll(engine);
         return;
     }
     defer _ = rime_api.*.free_context.?(&context);
+    if (context.composition.length == 0) {
+        hideAll(engine);
+        return;
+    }
 
     updatePreedit(engine, &context);
     updateLookupTable(engine, state.lookup_table, &context);
@@ -851,11 +860,13 @@ fn updateLookupTable(
         const text = makeCandidateText(candidate.text, candidate.comment);
         if (text != null) {
             c.ibus_lookup_table_append_candidate(table, text);
+            c.g_object_unref(text);
         }
 
         const label = makeCandidateLabel(&context.menu, i);
         if (label != null) {
             c.ibus_lookup_table_set_label(table, @intCast(i), label);
+            c.g_object_unref(label);
         }
     }
 
@@ -961,11 +972,13 @@ fn appendHotwordsFromText(list: *std.array_list.Managed(u8), text: []const u8) !
 fn appendHotwordTerm(list: *std.array_list.Managed(u8), raw: []const u8) !void {
     var term = std.mem.trim(u8, raw, " \t\r\n,.;:!?()[]{}<>\"'");
     if (term.len < 2 or list.items.len >= max_hotwords_bytes) return;
-    term = utf8SafeSuffix(term, max_hotword_term_bytes);
+    const separator_len: usize = if (list.items.len == 0) 0 else 1;
+    if (list.items.len + separator_len >= max_hotwords_bytes) return;
+    const remaining = max_hotwords_bytes - list.items.len - separator_len;
+    term = utf8SafePrefix(term, @min(max_hotword_term_bytes, remaining));
     if (term.len == 0) return;
     if (list.items.len != 0) try list.appendSlice("/");
-    const remaining = max_hotwords_bytes - list.items.len;
-    try list.appendSlice(term[0..@min(term.len, remaining)]);
+    try list.appendSlice(term);
 }
 
 fn isHotwordSeparator(byte: u8) bool {
@@ -987,6 +1000,11 @@ fn utf8ByteIndexForCursor(text: []const u8, cursor_pos: c.guint) usize {
 fn utf8SafeSuffix(text: []const u8, max_bytes: usize) []const u8 {
     if (text.len <= max_bytes) return text;
     return text[utf8BoundaryForward(text, text.len - max_bytes)..];
+}
+
+fn utf8SafePrefix(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    return text[0..utf8BoundaryBackward(text, max_bytes)];
 }
 
 fn utf8BoundaryForward(text: []const u8, index: usize) usize {
@@ -1126,4 +1144,10 @@ fn readLineFd(allocator: std.mem.Allocator, fd: c_int, max_len: usize) ![]u8 {
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
     std.log.err(fmt, args);
     std.process.exit(1);
+}
+
+test "UTF-8 safe prefix does not split multibyte codepoints" {
+    try std.testing.expectEqualStrings("你", utf8SafePrefix("你好a", 4));
+    try std.testing.expectEqualStrings("你好", utf8SafePrefix("你好a", 6));
+    try std.testing.expectEqualStrings("abc", utf8SafePrefix("abc", 16));
 }

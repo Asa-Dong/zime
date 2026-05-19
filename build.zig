@@ -4,6 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const voice_enabled = b.option(bool, "voice", "Build the optional local voice input service") orelse false;
+    const portable_rpath = b.option(bool, "portable-rpath", "Use bundle-relative rpath for the optional voice service") orelse false;
 
     const exe = b.addExecutable(.{
         .name = "zime-ibus",
@@ -14,13 +15,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    exe.root_module.addIncludePath(b.path("src"));
-    exe.root_module.linkSystemLibrary("c", .{});
-    exe.root_module.linkSystemLibrary("ibus-1.0", .{ .use_pkg_config = .force });
-    exe.root_module.linkSystemLibrary("glib-2.0", .{ .use_pkg_config = .force });
-    exe.root_module.linkSystemLibrary("gobject-2.0", .{ .use_pkg_config = .force });
-    exe.root_module.linkSystemLibrary("gio-2.0", .{ .use_pkg_config = .force });
-    exe.root_module.linkSystemLibrary("rime", .{ .use_pkg_config = .force });
+    configureIbusModule(b, exe.root_module);
 
     b.installArtifact(exe);
 
@@ -31,6 +26,14 @@ pub fn build(b: *std.Build) void {
 
     const run_step = b.step("run", "Run the IBus engine in the foreground");
     run_step.dependOn(&run_cmd.step);
+
+    const ibus_tests = b.addTest(.{
+        .root_module = exe.root_module,
+    });
+    const run_ibus_tests = b.addRunArtifact(ibus_tests);
+
+    const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&run_ibus_tests.step);
 
     if (voice_enabled) {
         const sherpa_root = b.graph.environ_map.get("SHERPA_ONNX_ROOT") orelse {
@@ -49,13 +52,46 @@ pub fn build(b: *std.Build) void {
             }),
         });
 
-        voice_exe.root_module.addIncludePath(b.path("src"));
-        voice_exe.root_module.addIncludePath(.{ .cwd_relative = sherpa_include });
-        voice_exe.root_module.addLibraryPath(.{ .cwd_relative = sherpa_lib });
-        voice_exe.root_module.addRPath(.{ .cwd_relative = sherpa_lib });
-        voice_exe.root_module.linkSystemLibrary("c", .{});
-        voice_exe.root_module.linkSystemLibrary("sherpa-onnx-c-api", .{});
+        configureVoiceModule(b, voice_exe.root_module, sherpa_include, sherpa_lib, portable_rpath);
+        if (portable_rpath) {
+            voice_exe.each_lib_rpath = false;
+        }
 
         b.installArtifact(voice_exe);
+
+        const voice_tests = b.addTest(.{
+            .root_module = voice_exe.root_module,
+        });
+        const run_voice_tests = b.addRunArtifact(voice_tests);
+        test_step.dependOn(&run_voice_tests.step);
     }
+}
+
+fn configureIbusModule(b: *std.Build, module: *std.Build.Module) void {
+    module.addIncludePath(b.path("src"));
+    module.linkSystemLibrary("c", .{});
+    module.linkSystemLibrary("ibus-1.0", .{ .use_pkg_config = .force });
+    module.linkSystemLibrary("glib-2.0", .{ .use_pkg_config = .force });
+    module.linkSystemLibrary("gobject-2.0", .{ .use_pkg_config = .force });
+    module.linkSystemLibrary("gio-2.0", .{ .use_pkg_config = .force });
+    module.linkSystemLibrary("rime", .{ .use_pkg_config = .force });
+}
+
+fn configureVoiceModule(
+    b: *std.Build,
+    module: *std.Build.Module,
+    sherpa_include: []const u8,
+    sherpa_lib: []const u8,
+    portable_rpath: bool,
+) void {
+    module.addIncludePath(b.path("src"));
+    module.addIncludePath(.{ .cwd_relative = sherpa_include });
+    module.addLibraryPath(.{ .cwd_relative = sherpa_lib });
+    if (portable_rpath) {
+        module.addRPathSpecial("$ORIGIN/../lib/sherpa-onnx/lib");
+    } else {
+        module.addRPath(.{ .cwd_relative = sherpa_lib });
+    }
+    module.linkSystemLibrary("c", .{});
+    module.linkSystemLibrary("sherpa-onnx-c-api", .{});
 }

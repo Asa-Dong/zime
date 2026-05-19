@@ -365,7 +365,7 @@ if [[ "$skip_build" -eq 0 ]]; then
   export ZIG_GLOBAL_CACHE_DIR=${ZIG_GLOBAL_CACHE_DIR:-"$root/.zig-global-cache"}
   mkdir -p "$ZIG_GLOBAL_CACHE_DIR"
   print "building release binaries with SHERPA_ONNX_ROOT=$SHERPA_ONNX_ROOT"
-  zig build -Dvoice=true -Doptimize="$optimize"
+  zig build -Dvoice=true -Dportable-rpath=true -Doptimize="$optimize"
 fi
 
 if [[ ! -x "$root/zig-out/bin/zime-ibus" || ! -x "$root/zig-out/bin/zime-voice" ]]; then
