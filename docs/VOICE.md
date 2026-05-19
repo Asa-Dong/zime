@@ -89,6 +89,60 @@ SenseVoice defaults to automatic language detection, mainly for mixed Chinese/En
 
 Zime also asks IBus for surrounding text and sends a small hotword/context payload built from nearby text and the latest committed text. sherpa-onnx hotword support depends on the model, so hotwords are disabled by default for now; the context plumbing is kept for models where it is verified to help.
 
+## Optional Ollama Correction
+
+Zime can call a local Ollama model after ASR and before `commit_text`. It is disabled by default. The pipeline is:
+
+```text
+ASR -> tag cleanup -> optional punctuation -> Ollama /api/generate -> guard checks -> commit_text
+```
+
+If Ollama is unavailable, times out, returns empty output, returns multiple lines, drops sentence boundaries, drops question marks, or returns text that is unreasonably longer or shorter than the input, `zime-voice` falls back to the original recognition result.
+
+Enable it with:
+
+```sh
+./scripts/install-voice.zsh \
+  --model qwen3-asr \
+  --with-correction \
+  --correction-timeout-ms 8000
+```
+
+The default Ollama model is `qwen3:4b-instruct-2507-q4_K_M`. Pull it before first use:
+
+```sh
+ollama pull qwen3:4b-instruct-2507-q4_K_M
+```
+
+The correction prompt can be overridden with an environment variable. Use `{input}` as the recognized-text placeholder. If `{input}` is omitted, Zime treats the value as a rule prefix and appends `原句：...` plus `结果：` automatically. Use literal `\n` for newlines in install scripts or systemd environment:
+
+```sh
+ZIME_VOICE_CORRECTION_PROMPT='Only fix ASR typos. Do not rewrite meaning or delete words.\nInput: {input}\nOutput:' \
+./scripts/install-voice.zsh --model qwen3-asr --with-correction
+```
+
+Override the Ollama endpoint or model with environment variables:
+
+```sh
+ZIME_VOICE_CORRECTION_OLLAMA_MODEL=qwen3:4b-instruct-2507-q4_K_M \
+ZIME_VOICE_CORRECTION_OLLAMA_HOST=http://127.0.0.1:11434 \
+./scripts/install-voice.zsh --model qwen3-asr --with-correction
+```
+
+Enable input/output logs while debugging:
+
+```sh
+./scripts/install-voice.zsh \
+  --model qwen3-asr \
+  --with-correction \
+  --correction-timeout-ms 8000 \
+  --correction-debug
+```
+
+Then watch `journalctl --user -u zime-voice.service -f` for `voice correction: input="..." output="..."`. This logs recognized text, so keep it temporary.
+
+This correction path is intentionally conservative. It is useful for experimentation, but it is still a generative LLM step and should be tested against real daily input before enabling permanently.
+
 ## Environment
 
 - Socket: `${ZIME_VOICE_SOCKET:-$XDG_RUNTIME_DIR/zime-voice.sock}`
@@ -99,6 +153,14 @@ Zime also asks IBus for surrounding text and sends a small hotword/context paylo
 - Max recording length: `ZIME_VOICE_MAX_SECONDS`, default `60`
 - Language hint: `ZIME_VOICE_LANGUAGE`, default `auto`; SenseVoice accepts `zh/en/ja/ko/yue`, FunASR Nano accepts `zh/en/ja`
 - Hotwords: `ZIME_VOICE_USE_HOTWORDS`, default `0`; only enable for supported transducer models
+- Correction: `ZIME_VOICE_ENABLE_CORRECTION`, default `0`
+- Correction timeout: `ZIME_VOICE_CORRECTION_TIMEOUT_MS`, default `8000`
+- Correction debug logs: `ZIME_VOICE_CORRECTION_DEBUG`, default `0`
+- Correction prompt template: `ZIME_VOICE_CORRECTION_PROMPT`; defaults to Zime's conservative built-in correction prompt, supports `{input}` and `\n`
+- Ollama host: `ZIME_VOICE_CORRECTION_OLLAMA_HOST`, default `${OLLAMA_HOST:-http://127.0.0.1:11434}`
+- Ollama model: `ZIME_VOICE_CORRECTION_OLLAMA_MODEL`, default `qwen3:4b-instruct-2507-q4_K_M`
+- Ollama keep-alive: `ZIME_VOICE_CORRECTION_OLLAMA_KEEPALIVE`, default `30m`
+- Ollama max output tokens: `ZIME_VOICE_CORRECTION_OLLAMA_NUM_PREDICT`, default `64`
 - sherpa-onnx install root for builds: `SHERPA_ONNX_ROOT`
 
 ## Release Bundle
@@ -140,4 +202,4 @@ The uninstall script does not remove apt/system dependencies.
 
 ## Privacy
 
-`zime-voice` is local and offline. Audio is recorded to a temporary wav file under the user runtime directory, decoded locally by sherpa-onnx, and then deleted. No audio or text is uploaded by Zime.
+`zime-voice` is local. Audio is recorded to a temporary wav file under the user runtime directory, decoded locally by sherpa-onnx, and then deleted. No audio is uploaded by Zime. If Ollama correction is enabled, recognized text is sent only to the configured Ollama host, which defaults to the local machine.

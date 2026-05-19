@@ -18,6 +18,7 @@ Zime 是一款为个人本机环境定制的中文输入法：
 
 - [架构说明](docs/ARCHITECTURE.zh-CN.md)：为什么选 IBus + Rime，以及运行时输入流程。
 - [语音输入](docs/VOICE.zh-CN.md)：SenseVoice / FireRed / FunASR Nano / Qwen3-ASR 模型选择、部署、打包和隐私说明。
+- [语音纠错实验记录](README.voice-correction-experiment.zh-CN.md)：ChineseErrorCorrector 和 Qwen 纠错测试结论，以及为什么不默认启用 LLM 纠错。
 - [排障和调试](docs/TROUBLESHOOTING.zh-CN.md)：GNOME 输入源、Fcitx5 共存、常用检查命令。
 
 ## 快速安装
@@ -97,6 +98,16 @@ SenseVoice 默认使用自动语种，适合中英混合。如果你只说中文
 - `qwen3-asr`：更大，语言和方言覆盖最广，适合高准确率实验，自带标点。
 
 使用方式：切到 `Zime Pinyin`，按住 `Alt` 说话，松开后识别并上屏。Alt 组合键不会触发语音输入。
+
+可以接一个本地纠错小模型做后处理，默认关闭：
+
+```sh
+./scripts/install-voice.zsh \
+  --model qwen3-asr \
+  --with-correction
+```
+
+纠错会直接调用本机 Ollama API，默认模型是 `qwen3:4b-instruct-2507-q4_K_M`；失败或超时会自动回退原文。
 
 详细模型能力见 [语音输入文档](docs/VOICE.zh-CN.md)。
 

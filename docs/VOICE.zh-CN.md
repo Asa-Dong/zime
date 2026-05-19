@@ -94,6 +94,52 @@ SenseVoice 默认走自动语种判断，主要是为了中英混合输入。纯
 
 Zime 也会向 IBus 请求 surrounding text，把光标附近文本和最近一次上屏文本整理成一小段上下文热词，随本次语音请求发给 `zime-voice`。注意：sherpa-onnx 的 hotwords 支持取决于具体模型，当前默认禁用 hotwords；这部分先作为上下文管线保留，方便后续只在确认有效的模型上开启。
 
+## 可选 Ollama 纠错
+
+Zime 支持一个默认关闭的内置 Ollama 纠错后处理，用来测试本地小型 LLM 对 ASR 文本的修复效果。流程是：
+
+```text
+ASR 识别 -> SenseVoice 标签清理 -> 可选标点恢复 -> Ollama /api/generate -> guard 校验 -> commit_text
+```
+
+纠错失败、Ollama 不可用、输出为空、输出多行、丢句、丢问号、明显过长或明显缩短时，`zime-voice` 会丢弃纠错结果并使用原始识别文本。
+
+启用方式：
+
+```sh
+./scripts/install-voice.zsh \
+  --model qwen3-asr \
+  --with-correction \
+  --correction-timeout-ms 8000
+```
+
+调试时可以打开纠错输入/输出日志：
+
+```sh
+./scripts/install-voice.zsh \
+  --model qwen3-asr \
+  --with-correction \
+  --correction-timeout-ms 8000 \
+  --correction-debug
+```
+
+默认调用本机 Ollama 的 `qwen3:4b-instruct-2507-q4_K_M`。首次使用前需要先拉模型：
+
+```sh
+ollama pull qwen3:4b-instruct-2507-q4_K_M
+```
+
+提示词可以通过变量覆盖。模板里写 `{input}` 表示识别文本；如果不写 `{input}`，Zime 会把变量内容当作规则前缀，并自动追加 `原句：...` 和 `结果：`。在安装脚本或 systemd 环境里要用字面量 `\n` 表示换行：
+
+```sh
+ZIME_VOICE_CORRECTION_PROMPT='只修正语音识别错字，不改写语义，不删词。\n原句：{input}\n结果：' \
+./scripts/install-voice.zsh --model qwen3-asr --with-correction
+```
+
+然后用 `journalctl --user -u zime-voice.service -f` 查看 `voice correction: input="..." output="..."`。这个日志会记录识别文本，只建议临时打开。
+
+`ChineseErrorCorrector3-4B-GGUF` 和 `Qwen3-4B-Instruct-2507 Q4_K_M` 的测试结论见 [语音纠错实验记录](../README.voice-correction-experiment.zh-CN.md)。当前结论是 Qwen 初测更稳，但生成式 LLM 仍只作为实验功能，不默认开启。
+
 ## 常用环境变量
 
 - Socket：`${ZIME_VOICE_SOCKET:-$XDG_RUNTIME_DIR/zime-voice.sock}`
@@ -104,6 +150,14 @@ Zime 也会向 IBus 请求 surrounding text，把光标附近文本和最近一�
 - 最长录音：`ZIME_VOICE_MAX_SECONDS`，默认 `60`
 - 语言 hint：`ZIME_VOICE_LANGUAGE`，默认 `auto`；SenseVoice 可用 `zh/en/ja/ko/yue`，FunASR Nano 可用 `zh/en/ja`
 - 热词开关：`ZIME_VOICE_USE_HOTWORDS`，默认 `0`；只建议在支持 hotwords 的 transducer 模型上开启
+- 纠错开关：`ZIME_VOICE_ENABLE_CORRECTION`，默认 `0`
+- 纠错超时：`ZIME_VOICE_CORRECTION_TIMEOUT_MS`，默认 `8000`
+- 纠错调试日志：`ZIME_VOICE_CORRECTION_DEBUG`，默认 `0`
+- 纠错提示词模板：`ZIME_VOICE_CORRECTION_PROMPT`，默认使用内置保守纠错提示词；支持 `{input}` 占位和 `\n` 换行转义
+- Ollama 地址：`ZIME_VOICE_CORRECTION_OLLAMA_HOST`，默认 `${OLLAMA_HOST:-http://127.0.0.1:11434}`
+- Ollama 纠错模型：`ZIME_VOICE_CORRECTION_OLLAMA_MODEL`，默认 `qwen3:4b-instruct-2507-q4_K_M`
+- Ollama keep-alive：`ZIME_VOICE_CORRECTION_OLLAMA_KEEPALIVE`，默认 `30m`
+- Ollama 输出 token 数：`ZIME_VOICE_CORRECTION_OLLAMA_NUM_PREDICT`，默认 `64`
 - sherpa-onnx 构建根目录：`SHERPA_ONNX_ROOT`
 
 ## Release 打包
@@ -144,4 +198,4 @@ Zime 也会向 IBus 请求 surrounding text，把光标附近文本和最近一�
 
 ## 隐私说明
 
-`zime-voice` 完全本地离线运行。音频只会临时录到当前用户 runtime 目录下的 wav 文件，识别完成后删除。Zime 不上传音频，也不上传识别文本。
+`zime-voice` 本地运行。音频只会临时录到当前用户 runtime 目录下的 wav 文件，识别完成后删除。Zime 不上传音频。启用 Ollama 纠错时，识别文本只会发送到配置的 Ollama 地址，默认是本机。

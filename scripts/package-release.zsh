@@ -16,6 +16,15 @@ Options:
       --punct VALUE       Punctuation: auto, on, off, 1, 0, true, false
       --with-punct        Bundle and enable punctuation restoration
       --no-punct          Do not bundle punctuation restoration
+      --with-correction   Enable built-in Ollama text correction in the bundled service
+      --no-correction     Disable Ollama text correction
+      --correction-timeout-ms MS
+                          Ollama correction timeout, default: 8000
+      --correction-prompt TEXT
+                          Ollama correction prompt template; use {input} as the text placeholder
+      --correction-debug  Log correction input/output to journald
+      --no-correction-debug
+                          Do not log correction input/output
   -o, --output-dir DIR    Output directory, default: dist
       --name NAME         Package directory/archive base name
       --optimize MODE     Zig optimize mode, default: ReleaseSafe
@@ -26,12 +35,17 @@ Options:
 The release bundle includes only runtime binaries, sherpa-onnx shared libraries,
 voice model files, and a self-contained deployment script.
 Downloads are cached under ${ZIME_VOICE_CACHE_DIR:-.deps/voice} before bundling.
+Use literal \n in ZIME_VOICE_CORRECTION_PROMPT for newlines.
 EOF
 }
 
 model_arg=""
 language_arg=""
 punct_arg=""
+correction_enabled_arg=""
+correction_timeout_ms_arg=""
+correction_prompt_arg=""
+correction_debug_arg=""
 output_dir="$root/dist"
 package_name=""
 optimize="ReleaseSafe"
@@ -82,6 +96,46 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-punct)
       punct_arg=0
+      shift
+      ;;
+    --with-correction)
+      correction_enabled_arg=1
+      shift
+      ;;
+    --no-correction)
+      correction_enabled_arg=0
+      shift
+      ;;
+    --correction-timeout-ms)
+      if [[ $# -lt 2 ]]; then
+        print -u2 "missing value for $1"
+        exit 2
+      fi
+      correction_timeout_ms_arg=$2
+      shift 2
+      ;;
+    --correction-timeout-ms=*)
+      correction_timeout_ms_arg=${1#*=}
+      shift
+      ;;
+    --correction-prompt)
+      if [[ $# -lt 2 ]]; then
+        print -u2 "missing value for $1"
+        exit 2
+      fi
+      correction_prompt_arg=$2
+      shift 2
+      ;;
+    --correction-prompt=*)
+      correction_prompt_arg=${1#*=}
+      shift
+      ;;
+    --correction-debug)
+      correction_debug_arg=1
+      shift
+      ;;
+    --no-correction-debug)
+      correction_debug_arg=0
       shift
       ;;
     -o|--output-dir)
@@ -157,6 +211,15 @@ need_cmd curl
 need_cmd tar
 need_cmd zig
 
+escape_double_quoted() {
+  local value=$1
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  value=${value//\$/\\$}
+  value=${value//\`/\\\`}
+  print -r -- "$value"
+}
+
 data_home=${XDG_DATA_HOME:-$HOME/.local/share}
 voice_home="$data_home/zime/voice"
 models_dir="$voice_home/models"
@@ -210,6 +273,46 @@ elif ! punct_enabled=$(zime_voice_normalize_punct_enabled "$punct_enabled"); the
   print -u2 "supported values: auto, 1, 0, true, false, yes, no, on, off"
   exit 1
 fi
+if [[ -n "$correction_enabled_arg" ]]; then
+  correction_enabled=$correction_enabled_arg
+elif [[ -n "${ZIME_VOICE_ENABLE_CORRECTION:-}" ]]; then
+  correction_enabled=$ZIME_VOICE_ENABLE_CORRECTION
+else
+  correction_enabled=0
+fi
+if ! correction_enabled=$(zime_voice_normalize_punct_enabled "$correction_enabled"); then
+  print -u2 "unsupported correction value: ${correction_enabled_arg:-${ZIME_VOICE_ENABLE_CORRECTION:-}}"
+  print -u2 "supported values: 1, 0, true, false, yes, no, on, off"
+  exit 1
+fi
+correction_timeout_ms=${correction_timeout_ms_arg:-${ZIME_VOICE_CORRECTION_TIMEOUT_MS:-8000}}
+if [[ ! "$correction_timeout_ms" == <-> || "$correction_timeout_ms" -lt 1 ]]; then
+  print -u2 "unsupported correction timeout: $correction_timeout_ms"
+  exit 1
+fi
+correction_debug=${correction_debug_arg:-${ZIME_VOICE_CORRECTION_DEBUG:-0}}
+if ! correction_debug=$(zime_voice_normalize_punct_enabled "$correction_debug"); then
+  print -u2 "unsupported correction debug value: ${correction_debug_arg:-${ZIME_VOICE_CORRECTION_DEBUG:-}}"
+  print -u2 "supported values: 1, 0, true, false, yes, no, on, off"
+  exit 1
+fi
+correction_ollama_host=${ZIME_VOICE_CORRECTION_OLLAMA_HOST:-${OLLAMA_HOST:-http://127.0.0.1:11434}}
+correction_ollama_model=${ZIME_VOICE_CORRECTION_OLLAMA_MODEL:-qwen3:4b-instruct-2507-q4_K_M}
+correction_ollama_keepalive=${ZIME_VOICE_CORRECTION_OLLAMA_KEEPALIVE:-30m}
+correction_ollama_num_predict=${ZIME_VOICE_CORRECTION_OLLAMA_NUM_PREDICT:-64}
+correction_prompt=${correction_prompt_arg:-${ZIME_VOICE_CORRECTION_PROMPT:-}}
+if [[ ! "$correction_ollama_num_predict" == <-> || "$correction_ollama_num_predict" -lt 1 ]]; then
+  print -u2 "unsupported correction num_predict: $correction_ollama_num_predict"
+  exit 1
+fi
+if [[ "$correction_prompt" == *$'\n'* || "$correction_prompt" == *$'\r'* ]]; then
+  print -u2 "correction prompt must be one line; use literal \\n for newlines"
+  exit 1
+fi
+correction_ollama_host_dq=$(escape_double_quoted "$correction_ollama_host")
+correction_ollama_model_dq=$(escape_double_quoted "$correction_ollama_model")
+correction_ollama_keepalive_dq=$(escape_double_quoted "$correction_ollama_keepalive")
+correction_prompt_dq=$(escape_double_quoted "$correction_prompt")
 
 mkdir -p "$cache_dir"
 
@@ -323,6 +426,14 @@ voice_language="$voice_language"
 model_name="$model_name"
 punct_enabled="$punct_enabled"
 punct_model_name="$punct_model_name"
+correction_enabled="$correction_enabled"
+correction_timeout_ms="$correction_timeout_ms"
+correction_debug="$correction_debug"
+correction_prompt="$correction_prompt_dq"
+correction_ollama_host="$correction_ollama_host_dq"
+correction_ollama_model="$correction_ollama_model_dq"
+correction_ollama_keepalive="$correction_ollama_keepalive_dq"
+correction_ollama_num_predict="$correction_ollama_num_predict"
 
 if ! command -v pw-record >/dev/null 2>&1; then
   print -u2 "warning: pw-record is missing; install pipewire-bin before using voice input."
@@ -379,6 +490,14 @@ Environment=ZIME_VOICE_ENABLE_PUNCT=\$punct_enabled
 Environment=ZIME_VOICE_PUNCT_MODEL_DIR=\$bundle/models/\$punct_model_name
 Environment=ZIME_VOICE_LANGUAGE=\$voice_language
 Environment=ZIME_VOICE_USE_HOTWORDS=0
+Environment=ZIME_VOICE_ENABLE_CORRECTION=\$correction_enabled
+Environment=ZIME_VOICE_CORRECTION_TIMEOUT_MS=\$correction_timeout_ms
+Environment=ZIME_VOICE_CORRECTION_DEBUG=\$correction_debug
+Environment="ZIME_VOICE_CORRECTION_PROMPT=\$correction_prompt"
+Environment="ZIME_VOICE_CORRECTION_OLLAMA_HOST=\$correction_ollama_host"
+Environment="ZIME_VOICE_CORRECTION_OLLAMA_MODEL=\$correction_ollama_model"
+Environment="ZIME_VOICE_CORRECTION_OLLAMA_KEEPALIVE=\$correction_ollama_keepalive"
+Environment=ZIME_VOICE_CORRECTION_OLLAMA_NUM_PREDICT=\$correction_ollama_num_predict
 Environment=LD_LIBRARY_PATH=\$bundle/lib/sherpa-onnx/lib
 ExecStart=\$bundle/bin/zime-voice
 Restart=on-failure
@@ -400,6 +519,19 @@ print "model type: \$model_type"
 print "language: \$voice_language"
 print "model: \$bundle/models/\$model_name"
 print "punctuation: \$punct_enabled"
+print "correction: \$correction_enabled"
+if [[ "\$correction_enabled" -eq 1 ]]; then
+  print "correction timeout: \${correction_timeout_ms}ms"
+  print "correction debug: \$correction_debug"
+  print "correction ollama host: \$correction_ollama_host"
+  print "correction ollama model: \$correction_ollama_model"
+  print "correction ollama num_predict: \$correction_ollama_num_predict"
+  if [[ -n "\$correction_prompt" ]]; then
+    print "custom correction prompt: 1"
+  else
+    print "custom correction prompt: 0"
+  fi
+fi
 EOF
 chmod +x "$bundle/install-bundle.zsh"
 

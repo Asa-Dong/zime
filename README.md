@@ -13,7 +13,7 @@ Chinese input style, and a local-first debugging workflow.
 ## Docs
 
 - [Architecture](docs/ARCHITECTURE.md): why Zime uses IBus + Rime and how input flows.
-- [Voice input](docs/VOICE.md): SenseVoice / FireRed / FunASR Nano / Qwen3-ASR model choices, install, release packaging, and privacy.
+- [Voice input](docs/VOICE.md): SenseVoice / FireRed / FunASR Nano / Qwen3-ASR model choices, install, release packaging, privacy, and optional Qwen correction.
 - [Troubleshooting](docs/TROUBLESHOOTING.md): GNOME input sources, Fcitx5 coexistence, and debug commands.
 
 ## Quick Install
@@ -92,6 +92,16 @@ Daily-use guidance:
 
 Use it from `Zime Pinyin` by holding `Alt`, speaking, then releasing the key.
 Alt combinations do not trigger voice input.
+
+You can optionally add local Ollama text correction as a post-processing step:
+
+```sh
+./scripts/install-voice.zsh \
+  --model qwen3-asr \
+  --with-correction
+```
+
+Correction calls the local Ollama API directly. The default model is `qwen3:4b-instruct-2507-q4_K_M`; failures and timeouts fall back to the original text.
 
 See [Voice input](docs/VOICE.md) for model details.
 

@@ -443,7 +443,7 @@ fn handleShiftToggleKey(engine: ?*c.IBusEngine, state: *EngineState, keyval: c.g
     if ((modifiers & c.IBUS_RELEASE_MASK) == 0) {
         state.shift_toggle_pending = true;
         state.shift_toggle_keyval = keyval;
-        return gtrue;
+        return gfalse;
     }
 
     const should_toggle = state.shift_toggle_pending and state.shift_toggle_keyval == keyval;
@@ -451,7 +451,7 @@ fn handleShiftToggleKey(engine: ?*c.IBusEngine, state: *EngineState, keyval: c.g
     if (!should_toggle) return gfalse;
 
     toggleAsciiMode(engine, state);
-    return gtrue;
+    return gfalse;
 }
 
 fn clearShiftToggle(state: *EngineState) void {

@@ -13,6 +13,25 @@ const default_qwen3_asr_model_name = "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25
 const default_punct_model_name = "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8";
 const default_max_seconds: u32 = 60;
 const default_language = "auto";
+const default_correction_timeout_ms: u32 = 8000;
+const default_correction_max_bytes: usize = 4096;
+const default_correction_ollama_host = "http://127.0.0.1:11434";
+const default_correction_ollama_model = "qwen3:4b-instruct-2507-q4_K_M";
+const default_correction_ollama_keep_alive = "30m";
+const default_correction_ollama_num_predict: u32 = 64;
+const default_correction_prompt_template =
+    "任务：把中文语音识别结果修成用户更可能说出的原句。规则：可以修正高置信的同音/近音错字、" ++
+    "不合上下文的合法词、地名/常见短语的近音错词、ASR常见错词、明显漏字和明显英文技术词拼写错误；" ++
+    "没有较明确错误就原样输出；必须保留原句所有信息、词序、句子数量和问号；" ++
+    "不要删词；不要润色；不要补充新内容；只输出最终句子。\n" ++
+    "例子：这个输入法的语音识别有时候会漏子。=>这个输入法的语音识别有时候会漏字。\n" ++
+    "例子：然后同步一下项目近度。=>然后同步一下项目进度。\n" ++
+    "例子：能不能帮我看一下这个soket报错。=>能不能帮我看一下这个socket报错。\n" ++
+    "例子：这个模型识别有一点飘，尤其是短剧。=>这个模型识别有一点飘，尤其是短句。\n" ++
+    "例子：我来自那个东杯呀。=>我来自那个东北呀。\n" ++
+    "原句：{input}\n结果：";
+const max_correction_prompt_template_bytes: usize = 16 * 1024;
+const max_ollama_response_bytes: usize = 1024 * 1024;
 const min_audio_samples = 8000;
 const silence_peak_threshold: f32 = 0.01;
 const silence_mean_square_threshold: f64 = 0.00000225;
@@ -31,8 +50,16 @@ const Service = struct {
     punct_model_dir: [:0]u8,
     model_type: [:0]u8,
     language: [:0]u8,
+    correction_ollama_host: [:0]u8,
+    correction_ollama_model: [:0]u8,
+    correction_ollama_keep_alive: [:0]u8,
+    correction_ollama_num_predict: u32,
+    correction_prompt_template: []u8,
     use_hotwords: bool,
     enable_punct: bool,
+    enable_correction: bool,
+    correction_debug: bool,
+    correction_timeout_ms: u32,
     max_seconds: u32,
     recognizer: ?*const c.SherpaOnnxOfflineRecognizer = null,
     punctuator: ?*const c.SherpaOnnxOfflinePunctuation = null,
@@ -55,6 +82,10 @@ const Service = struct {
         self.allocator.free(self.punct_model_dir);
         self.allocator.free(self.model_type);
         self.allocator.free(self.language);
+        self.allocator.free(self.correction_ollama_host);
+        self.allocator.free(self.correction_ollama_model);
+        self.allocator.free(self.correction_ollama_keep_alive);
+        self.allocator.free(self.correction_prompt_template);
     }
 
     fn run(self: *Service) !void {
@@ -350,7 +381,9 @@ const Service = struct {
         const raw = if (result.*.text == null) "" else std.mem.span(result.*.text);
         const cleaned = try cleanSenseVoiceText(self.allocator, raw);
         defer self.allocator.free(cleaned);
-        return self.applyPunctuation(cleaned);
+        const punctuated = try self.applyPunctuation(cleaned);
+        defer self.allocator.free(punctuated);
+        return self.applyCorrection(punctuated);
     }
 
     fn ensurePunctuator(self: *Service) !*const c.SherpaOnnxOfflinePunctuation {
@@ -387,6 +420,40 @@ const Service = struct {
         defer c.SherpaOfflinePunctuationFreeText(output);
         const punctuated = std.mem.trim(u8, std.mem.span(output), " \t\r\n");
         return self.allocator.dupe(u8, punctuated);
+    }
+
+    fn applyCorrection(self: *Service, text: []const u8) ![]u8 {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (!self.enable_correction or trimmed.len == 0) return self.allocator.dupe(u8, trimmed);
+
+        const raw_output = runOllamaCorrection(
+            self.allocator,
+            self.correction_ollama_host,
+            self.correction_ollama_model,
+            self.correction_ollama_keep_alive,
+            self.correction_ollama_num_predict,
+            self.correction_prompt_template,
+            trimmed,
+            self.correction_timeout_ms,
+        ) catch |err| {
+            std.log.warn("voice correction skipped: {s}", .{@errorName(err)});
+            if (self.correction_debug) {
+                std.log.info("voice correction failed: input=\"{s}\" error=\"{s}\"", .{ trimmed, @errorName(err) });
+            }
+            return self.allocator.dupe(u8, trimmed);
+        };
+        defer self.allocator.free(raw_output);
+
+        const accepted = acceptedCorrectionOutput(trimmed, raw_output) orelse {
+            if (self.correction_debug) {
+                std.log.info("voice correction rejected: input=\"{s}\" raw_len={d}", .{ trimmed, raw_output.len });
+            }
+            return self.allocator.dupe(u8, trimmed);
+        };
+        if (self.correction_debug) {
+            std.log.info("voice correction: input=\"{s}\" output=\"{s}\"", .{ trimmed, accepted });
+        }
+        return self.allocator.dupe(u8, accepted);
     }
 
     fn selfTest(self: *Service) ![]u8 {
@@ -447,8 +514,20 @@ fn makeService(allocator: std.mem.Allocator) !Service {
     errdefer allocator.free(punct_model_dir);
     const language = try makeLanguage(allocator);
     errdefer allocator.free(language);
+    const correction_ollama_host = try makeEnvZ(allocator, "ZIME_VOICE_CORRECTION_OLLAMA_HOST", cstrEnv("OLLAMA_HOST") orelse default_correction_ollama_host);
+    errdefer allocator.free(correction_ollama_host);
+    const correction_ollama_model = try makeEnvZ(allocator, "ZIME_VOICE_CORRECTION_OLLAMA_MODEL", default_correction_ollama_model);
+    errdefer allocator.free(correction_ollama_model);
+    const correction_ollama_keep_alive = try makeEnvZ(allocator, "ZIME_VOICE_CORRECTION_OLLAMA_KEEPALIVE", default_correction_ollama_keep_alive);
+    errdefer allocator.free(correction_ollama_keep_alive);
+    const correction_prompt_template = try makeCorrectionPromptTemplate(allocator);
+    errdefer allocator.free(correction_prompt_template);
     const use_hotwords = parseEnvBool("ZIME_VOICE_USE_HOTWORDS") orelse false;
     const enable_punct = parseEnvBool("ZIME_VOICE_ENABLE_PUNCT") orelse shouldPunctuateByDefault(model_type);
+    const enable_correction = parseEnvBool("ZIME_VOICE_ENABLE_CORRECTION") orelse false;
+    const correction_debug = parseEnvBool("ZIME_VOICE_CORRECTION_DEBUG") orelse false;
+    const correction_timeout_ms = parseEnvU32("ZIME_VOICE_CORRECTION_TIMEOUT_MS") orelse default_correction_timeout_ms;
+    const correction_ollama_num_predict = parseEnvU32("ZIME_VOICE_CORRECTION_OLLAMA_NUM_PREDICT") orelse default_correction_ollama_num_predict;
     const max_seconds = parseEnvU32("ZIME_VOICE_MAX_SECONDS") orelse default_max_seconds;
     return .{
         .allocator = allocator,
@@ -457,8 +536,16 @@ fn makeService(allocator: std.mem.Allocator) !Service {
         .punct_model_dir = punct_model_dir,
         .model_type = model_type,
         .language = language,
+        .correction_ollama_host = correction_ollama_host,
+        .correction_ollama_model = correction_ollama_model,
+        .correction_ollama_keep_alive = correction_ollama_keep_alive,
+        .correction_ollama_num_predict = correction_ollama_num_predict,
+        .correction_prompt_template = correction_prompt_template,
         .use_hotwords = use_hotwords,
         .enable_punct = enable_punct,
+        .enable_correction = enable_correction,
+        .correction_debug = correction_debug,
+        .correction_timeout_ms = correction_timeout_ms,
         .max_seconds = max_seconds,
     };
 }
@@ -675,6 +762,392 @@ fn writeAll(fd: c_int, bytes: []const u8) !void {
     }
 }
 
+fn runOllamaCorrection(
+    allocator: std.mem.Allocator,
+    raw_host: []const u8,
+    model: []const u8,
+    keep_alive: []const u8,
+    num_predict: u32,
+    prompt_template: []const u8,
+    input: []const u8,
+    timeout_ms: u32,
+) ![]u8 {
+    const parsed_host = try parseOllamaHost(raw_host);
+    const prompt = try makeCorrectionPrompt(allocator, prompt_template, input);
+    defer allocator.free(prompt);
+    const payload = try makeOllamaPayload(allocator, model, keep_alive, num_predict, prompt);
+    defer allocator.free(payload);
+
+    const response = try postOllamaGenerate(allocator, parsed_host, payload, timeout_ms);
+    defer allocator.free(response);
+
+    const body = try makeHttpBody(allocator, response);
+    defer allocator.free(body);
+    const text = try parseOllamaResponseText(allocator, body);
+    defer allocator.free(text);
+    return try cleanOllamaCorrectionResponse(allocator, text, input);
+}
+
+const OllamaHost = struct {
+    host: []const u8,
+    port: u16,
+};
+
+fn parseOllamaHost(raw: []const u8) !OllamaHost {
+    var rest = raw;
+    if (std.mem.startsWith(u8, rest, "http://")) {
+        rest = rest["http://".len..];
+    } else if (std.mem.startsWith(u8, rest, "https://")) {
+        return error.UnsupportedOllamaScheme;
+    }
+
+    if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+        rest = rest[0..slash];
+    }
+    if (rest.len == 0) return error.InvalidOllamaHost;
+
+    var host = rest;
+    var port: u16 = 11434;
+    if (std.mem.lastIndexOfScalar(u8, rest, ':')) |colon| {
+        host = rest[0..colon];
+        port = std.fmt.parseUnsigned(u16, rest[colon + 1 ..], 10) catch return error.InvalidOllamaHost;
+    }
+    if (host.len == 0) return error.InvalidOllamaHost;
+    return .{ .host = host, .port = port };
+}
+
+fn makeCorrectionPrompt(allocator: std.mem.Allocator, prompt_template: []const u8, input: []const u8) ![]u8 {
+    var list = std.array_list.Managed(u8).init(allocator);
+    errdefer list.deinit();
+
+    const placeholder = "{input}";
+    var rest = prompt_template;
+    var replaced = false;
+    while (std.mem.indexOf(u8, rest, placeholder)) |idx| {
+        replaced = true;
+        try list.appendSlice(rest[0..idx]);
+        try list.appendSlice(input);
+        rest = rest[idx + placeholder.len ..];
+    }
+    try list.appendSlice(rest);
+
+    if (!replaced) {
+        if (prompt_template.len > 0 and !isAsciiWhitespace(prompt_template[prompt_template.len - 1])) {
+            try list.appendSlice("\n");
+        }
+        try list.appendSlice("原句：");
+        try list.appendSlice(input);
+        try list.appendSlice("\n结果：");
+    }
+
+    return list.toOwnedSlice();
+}
+
+fn isAsciiWhitespace(ch: u8) bool {
+    return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
+}
+
+fn makeCorrectionPromptTemplate(allocator: std.mem.Allocator) ![]u8 {
+    const raw = cstrEnv("ZIME_VOICE_CORRECTION_PROMPT") orelse default_correction_prompt_template;
+    if (raw.len > max_correction_prompt_template_bytes) return error.CorrectionPromptTooLarge;
+    return try expandPromptEscapes(allocator, raw);
+}
+
+fn expandPromptEscapes(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var list = std.array_list.Managed(u8).init(allocator);
+    errdefer list.deinit();
+
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '\\' and i + 1 < raw.len) {
+            switch (raw[i + 1]) {
+                'n' => {
+                    try list.append('\n');
+                    i += 2;
+                    continue;
+                },
+                'r' => {
+                    try list.append('\r');
+                    i += 2;
+                    continue;
+                },
+                't' => {
+                    try list.append('\t');
+                    i += 2;
+                    continue;
+                },
+                '\\' => {
+                    try list.append('\\');
+                    i += 2;
+                    continue;
+                },
+                '"' => {
+                    try list.append('"');
+                    i += 2;
+                    continue;
+                },
+                else => {},
+            }
+        }
+        try list.append(raw[i]);
+        i += 1;
+    }
+
+    return list.toOwnedSlice();
+}
+
+fn makeOllamaPayload(
+    allocator: std.mem.Allocator,
+    model: []const u8,
+    keep_alive: []const u8,
+    num_predict: u32,
+    prompt: []const u8,
+) ![]u8 {
+    var list = std.array_list.Managed(u8).init(allocator);
+    errdefer list.deinit();
+    try list.appendSlice("{\"model\":");
+    try appendJsonString(&list, model);
+    try list.appendSlice(",\"prompt\":");
+    try appendJsonString(&list, prompt);
+    try list.appendSlice(",\"stream\":false,\"keep_alive\":");
+    try appendJsonString(&list, keep_alive);
+    try list.print(
+        ",\"options\":{{\"temperature\":0,\"top_p\":0.1,\"num_predict\":{d},\"repeat_penalty\":1.4,\"stop\":[",
+        .{num_predict},
+    );
+    try appendJsonString(&list, "\n");
+    try list.appendSlice(",");
+    try appendJsonString(&list, "<|im_end|>");
+    try list.appendSlice("]}}}");
+    return list.toOwnedSlice();
+}
+
+fn postOllamaGenerate(allocator: std.mem.Allocator, host: OllamaHost, payload: []const u8, timeout_ms: u32) ![]u8 {
+    const fd = try connectOllama(host, timeout_ms);
+    defer _ = c.close(fd);
+
+    var request = std.array_list.Managed(u8).init(allocator);
+    defer request.deinit();
+    try request.appendSlice("POST /api/generate HTTP/1.1\r\nHost: ");
+    try request.appendSlice(host.host);
+    try request.print(":{d}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n", .{ host.port, payload.len });
+    try request.appendSlice(payload);
+    try writeAll(fd, request.items);
+    return try readHttpResponse(allocator, fd, max_ollama_response_bytes);
+}
+
+fn connectOllama(host: OllamaHost, timeout_ms: u32) !c_int {
+    const fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+    if (fd < 0) return error.OllamaConnectFailed;
+    errdefer _ = c.close(fd);
+
+    var timeout = c.struct_timeval{
+        .tv_sec = @intCast(@max(@as(u32, 1), (timeout_ms + 999) / 1000)),
+        .tv_usec = 0,
+    };
+    _ = c.setsockopt(fd, c.SOL_SOCKET, c.SO_RCVTIMEO, @ptrCast(&timeout), @sizeOf(c.struct_timeval));
+    _ = c.setsockopt(fd, c.SOL_SOCKET, c.SO_SNDTIMEO, @ptrCast(&timeout), @sizeOf(c.struct_timeval));
+
+    var addr: c.struct_sockaddr_in = undefined;
+    @memset(std.mem.asBytes(&addr), 0);
+    addr.sin_family = c.AF_INET;
+    addr.sin_port = c.htons(host.port);
+
+    const ipv4 = if (std.mem.eql(u8, host.host, "localhost")) "127.0.0.1" else host.host;
+    const ipv4_z = try std.heap.c_allocator.dupeZ(u8, ipv4);
+    defer std.heap.c_allocator.free(ipv4_z);
+    if (c.inet_pton(c.AF_INET, ipv4_z.ptr, &addr.sin_addr) != 1) return error.UnsupportedOllamaHost;
+
+    if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_in)) != 0) return error.OllamaConnectFailed;
+    return fd;
+}
+
+fn readHttpResponse(allocator: std.mem.Allocator, fd: c_int, max_len: usize) ![]u8 {
+    var list = std.array_list.Managed(u8).init(allocator);
+    errdefer list.deinit();
+    var buf: [4096]u8 = undefined;
+
+    while (true) {
+        const n = c.read(fd, &buf, buf.len);
+        if (n < 0) return error.OllamaReadFailed;
+        if (n == 0) break;
+        const chunk = buf[0..@intCast(n)];
+        if (list.items.len + chunk.len > max_len) return error.OllamaResponseTooLarge;
+        try list.appendSlice(chunk);
+    }
+    return list.toOwnedSlice();
+}
+
+fn makeHttpBody(allocator: std.mem.Allocator, response: []const u8) ![]u8 {
+    if (!std.mem.startsWith(u8, response, "HTTP/1.1 200") and !std.mem.startsWith(u8, response, "HTTP/1.0 200")) {
+        return error.OllamaHttpFailed;
+    }
+    const header_end = std.mem.indexOf(u8, response, "\r\n\r\n") orelse return error.InvalidOllamaResponse;
+    const headers = response[0..header_end];
+    const body = response[header_end + 4 ..];
+    if (std.ascii.indexOfIgnoreCase(headers, "transfer-encoding: chunked") != null) {
+        return try decodeChunkedBody(allocator, body);
+    }
+    return allocator.dupe(u8, body);
+}
+
+fn decodeChunkedBody(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
+    var list = std.array_list.Managed(u8).init(allocator);
+    errdefer list.deinit();
+    var rest = body;
+    while (true) {
+        const line_end = std.mem.indexOf(u8, rest, "\r\n") orelse return error.InvalidOllamaResponse;
+        const size_text = rest[0..line_end];
+        const size = std.fmt.parseUnsigned(usize, size_text, 16) catch return error.InvalidOllamaResponse;
+        rest = rest[line_end + 2 ..];
+        if (size == 0) break;
+        if (rest.len < size + 2) return error.InvalidOllamaResponse;
+        try list.appendSlice(rest[0..size]);
+        rest = rest[size + 2 ..];
+    }
+    return list.toOwnedSlice();
+}
+
+const OllamaGenerateResponse = struct {
+    response: []const u8 = "",
+};
+
+fn parseOllamaResponseText(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
+    var parsed = try std.json.parseFromSlice(OllamaGenerateResponse, allocator, body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    });
+    defer parsed.deinit();
+    return allocator.dupe(u8, parsed.value.response);
+}
+
+fn cleanOllamaCorrectionResponse(allocator: std.mem.Allocator, raw: []const u8, input: []const u8) ![]u8 {
+    var normalized = std.array_list.Managed(u8).init(allocator);
+    defer normalized.deinit();
+    for (raw) |ch| {
+        if (ch != '\r') try normalized.append(ch);
+    }
+    var text = std.mem.trim(u8, normalized.items, " \t\r\n");
+    if (std.mem.indexOfScalar(u8, text, '\n') != null) {
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r\n");
+            if (trimmed.len > 0) {
+                text = trimmed;
+                break;
+            }
+        }
+    }
+
+    const prefixes = [_][]const u8{
+        "输出：", "输出:", "纠正结果：", "纠正结果:", "纠正后的句子：", "纠正后的句子:", "正确句子：", "正确句子:",
+    };
+    for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, text, prefix)) {
+            text = std.mem.trim(u8, text[prefix.len..], " \t\r\n");
+            break;
+        }
+    }
+
+    const markers = [_][]const u8{ "结果：", "结果:", "输出：", "输出:", "纠正后：", "纠正后:" };
+    for (markers) |marker| {
+        if (std.mem.indexOf(u8, text, marker)) |idx| {
+            text = std.mem.trim(u8, text[idx + marker.len ..], " \t\r\n");
+        }
+    }
+    const arrows = [_][]const u8{ "=>", "=＞" };
+    for (arrows) |arrow| {
+        if (std.mem.lastIndexOf(u8, text, arrow)) |idx| {
+            text = std.mem.trim(u8, text[idx + arrow.len ..], " \t\r\n");
+        }
+    }
+
+    if (text.len >= 2 and text[0] == text[text.len - 1] and isQuote(text[0])) {
+        text = std.mem.trim(u8, text[1 .. text.len - 1], " \t\r\n");
+    }
+
+    const source_boundaries = sentenceBoundaryCount(input);
+    if (source_boundaries > 0) {
+        var seen: usize = 0;
+        var end: usize = text.len;
+        var i: usize = 0;
+        while (i < text.len) {
+            const len = sentenceBoundaryAt(text[i..]);
+            if (len > 0) {
+                seen += 1;
+                if (seen >= source_boundaries) {
+                    end = i + len;
+                    break;
+                }
+                i += len;
+            } else {
+                i += 1;
+            }
+        }
+        text = std.mem.trim(u8, text[0..end], " \t\r\n");
+    }
+
+    return allocator.dupe(u8, text);
+}
+
+fn isQuote(ch: u8) bool {
+    return ch == '"' or ch == '\'';
+}
+
+fn sentenceBoundaryAt(text: []const u8) usize {
+    const boundaries = [_][]const u8{ "。", "？", "！", ".", "?", "!" };
+    for (boundaries) |boundary| {
+        if (std.mem.startsWith(u8, text, boundary)) return boundary.len;
+    }
+    return 0;
+}
+
+fn acceptedCorrectionOutput(input: []const u8, raw_output: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, raw_output, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    if (trimmed.len > default_correction_max_bytes) return null;
+    if (std.mem.indexOfScalar(u8, trimmed, 0) != null) return null;
+    if (std.mem.indexOfScalar(u8, trimmed, '\n') != null) return null;
+    if (std.mem.indexOfScalar(u8, trimmed, '\r') != null) return null;
+
+    const input_sentence_count = sentenceBoundaryCount(input);
+    if (input_sentence_count > 1 and sentenceBoundaryCount(trimmed) < input_sentence_count) return null;
+    if (questionMarkCount(trimmed) < questionMarkCount(input)) return null;
+    if (input.len >= 24 and trimmed.len * 4 < input.len * 3) return null;
+
+    const max_reasonable_len = if (input.len > (std.math.maxInt(usize) - 128) / 3)
+        std.math.maxInt(usize)
+    else
+        input.len * 3 + 128;
+    if (trimmed.len > max_reasonable_len) return null;
+
+    return trimmed;
+}
+
+fn sentenceBoundaryCount(text: []const u8) usize {
+    return countOccurrences(text, "。") +
+        countOccurrences(text, "？") +
+        countOccurrences(text, "！") +
+        countOccurrences(text, ".") +
+        countOccurrences(text, "?") +
+        countOccurrences(text, "!");
+}
+
+fn questionMarkCount(text: []const u8) usize {
+    return countOccurrences(text, "？") + countOccurrences(text, "?");
+}
+
+fn countOccurrences(text: []const u8, needle: []const u8) usize {
+    if (needle.len == 0) return 0;
+    var count: usize = 0;
+    var rest = text;
+    while (std.mem.indexOf(u8, rest, needle)) |idx| {
+        count += 1;
+        rest = rest[idx + needle.len ..];
+    }
+    return count;
+}
+
 fn cleanSenseVoiceText(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     var list = std.array_list.Managed(u8).init(allocator);
     defer list.deinit();
@@ -716,6 +1189,10 @@ fn cstrEnv(name: [*:0]const u8) ?[]const u8 {
     const value = c.getenv(name);
     if (value == null or value[0] == 0) return null;
     return std.mem.span(value);
+}
+
+fn makeEnvZ(allocator: std.mem.Allocator, name: [*:0]const u8, default_value: []const u8) ![:0]u8 {
+    return try allocator.dupeZ(u8, cstrEnv(name) orelse default_value);
 }
 
 fn parseEnvU32(name: [*:0]const u8) ?u32 {
@@ -776,4 +1253,49 @@ test "punctuation defaults skip already-punctuated SenseVoice" {
     try std.testing.expect(shouldPunctuateByDefault("fire-red-aed"));
     try std.testing.expect(!shouldPunctuateByDefault("funasr-nano"));
     try std.testing.expect(!shouldPunctuateByDefault("qwen3-asr"));
+}
+
+test "voice correction output guard accepts simple rewrite" {
+    const accepted = acceptedCorrectionOutput("我要用zime输入", "我要用 Zime 输入\n").?;
+    try std.testing.expectEqualStrings("我要用 Zime 输入", accepted);
+}
+
+test "voice correction output guard rejects noisy output" {
+    try std.testing.expect(acceptedCorrectionOutput("你好", "\n") == null);
+    try std.testing.expect(acceptedCorrectionOutput("你好", "第一行\n第二行") == null);
+    try std.testing.expect(acceptedCorrectionOutput("你好", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx") == null);
+    try std.testing.expect(acceptedCorrectionOutput("你来自哪里？我来自那个东北呀。", "我来自那个东北呀。") == null);
+    try std.testing.expect(acceptedCorrectionOutput("今天我们九点半开个短会，然后同步一下项目进度。", "同步一下项目进度。") == null);
+}
+
+test "correction prompt template replaces input and decodes escapes" {
+    const decoded = try expandPromptEscapes(std.testing.allocator, "规则\\n原句：{input}\\n结果：");
+    defer std.testing.allocator.free(decoded);
+    const prompt = try makeCorrectionPrompt(std.testing.allocator, decoded, "这个soket报错");
+    defer std.testing.allocator.free(prompt);
+    try std.testing.expectEqualStrings("规则\n原句：这个soket报错\n结果：", prompt);
+
+    const prefix_prompt = try makeCorrectionPrompt(std.testing.allocator, "只修错别字。", "漏子");
+    defer std.testing.allocator.free(prefix_prompt);
+    try std.testing.expectEqualStrings("只修错别字。\n原句：漏子\n结果：", prefix_prompt);
+}
+
+test "parse Ollama correction host" {
+    const parsed = try parseOllamaHost("http://127.0.0.1:11434");
+    try std.testing.expectEqualStrings("127.0.0.1", parsed.host);
+    try std.testing.expectEqual(@as(u16, 11434), parsed.port);
+
+    const local = try parseOllamaHost("localhost:12345/api/generate");
+    try std.testing.expectEqualStrings("localhost", local.host);
+    try std.testing.expectEqual(@as(u16, 12345), local.port);
+}
+
+test "clean Ollama correction response preserves source sentence count" {
+    const cleaned = try cleanOllamaCorrectionResponse(
+        std.testing.allocator,
+        "纠正结果：第一句没问题。第二句同步一下项目进度。多余解释。",
+        "第一句没问题。第二句同步一下项目近度。",
+    );
+    defer std.testing.allocator.free(cleaned);
+    try std.testing.expectEqualStrings("第一句没问题。第二句同步一下项目进度。", cleaned);
 }
