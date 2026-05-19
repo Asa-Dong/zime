@@ -1,0 +1,6 @@
+.zig/
+.zig-global-cache/
+.zig-cache/
+.deps/
+zig-out/
+dist

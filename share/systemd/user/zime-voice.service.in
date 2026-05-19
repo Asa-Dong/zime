@@ -1,0 +1,20 @@
+[Unit]
+Description=Zime local voice input service
+After=graphical-session.target
+
+[Service]
+Type=simple
+Environment=SHERPA_ONNX_ROOT=@SHERPA_ONNX_ROOT@
+Environment=ZIME_VOICE_MODEL_TYPE=@ZIME_VOICE_MODEL_TYPE@
+Environment=ZIME_VOICE_MODEL_DIR=@ZIME_VOICE_MODEL_DIR@
+Environment=ZIME_VOICE_ENABLE_PUNCT=@ZIME_VOICE_ENABLE_PUNCT@
+Environment=ZIME_VOICE_PUNCT_MODEL_DIR=@ZIME_VOICE_PUNCT_MODEL_DIR@
+Environment=ZIME_VOICE_LANGUAGE=@ZIME_VOICE_LANGUAGE@
+Environment=ZIME_VOICE_USE_HOTWORDS=0
+Environment=LD_LIBRARY_PATH=@SHERPA_ONNX_ROOT@/lib
+ExecStart=@EXEC@
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

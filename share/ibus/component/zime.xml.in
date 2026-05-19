@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<component>
+  <name>im.zime.Zime</name>
+  <description>Zime personal Rime frontend</description>
+  <exec>@EXEC@ --ibus</exec>
+  <version>1.0.0</version>
+  <author>asa</author>
+  <license>MIT</license>
+  <homepage>https://github.com/rime/librime</homepage>
+  <textdomain>zime</textdomain>
+  <engines>
+    <engine>
+      <name>zime</name>
+      <longname>Zime Pinyin</longname>
+      <description>Zig IBus frontend powered by Rime</description>
+      <language>zh_CN</language>
+      <license>MIT</license>
+      <author>asa</author>
+      <icon>@ICON@</icon>
+      <layout>default</layout>
+      <layout_variant></layout_variant>
+      <layout_option></layout_option>
+      <hotkeys></hotkeys>
+      <setup></setup>
+      <version>1.0.0</version>
+      <textdomain>zime</textdomain>
+      <icon_prop_key></icon_prop_key>
+      <rank>100</rank>
+      <symbol>中</symbol>
+    </engine>
+  </engines>
+</component>
