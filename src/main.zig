@@ -30,6 +30,25 @@ var rime_modules = [_][*c]const u8{
     null,
 };
 
+const RimePlugin = struct {
+    module: [*:0]const u8,
+    library: [*:0]const u8,
+};
+
+const rime_plugins = [_]RimePlugin{
+    .{ .module = "lua", .library = "librime-lua.so" },
+    .{ .module = "octagram", .library = "librime-octagram.so" },
+    .{ .module = "charcode", .library = "librime-charcode.so" },
+};
+
+const rime_plugin_dirs = [_][]const u8{
+    "/usr/lib/x86_64-linux-gnu/rime-plugins",
+    "/usr/lib/aarch64-linux-gnu/rime-plugins",
+    "/usr/lib/rime-plugins",
+    "/usr/lib64/rime-plugins",
+    "/usr/local/lib/rime-plugins",
+};
+
 const RuntimePaths = struct {
     user_data_dir: [:0]u8,
     shared_data_dir: [:0]u8,
@@ -38,7 +57,6 @@ const RuntimePaths = struct {
 
 const EngineState = struct {
     session_id: c.RimeSessionId = 0,
-    lookup_table: ?*c.IBusLookupTable = null,
     voice_recording: bool = false,
     voice_request_id: u64 = 0,
     voice_started_at_us: c.gint64 = 0,
@@ -105,6 +123,8 @@ pub fn main() !void {
     if (rime_api == null) {
         fatal("librime did not return an API table", .{});
     }
+
+    loadRimePlugins(allocator);
 
     var traits = rimeTraits(paths);
     if (rime_api.*.setup) |setup| setup(&traits);
@@ -189,6 +209,47 @@ fn rimeTraits(paths: RuntimePaths) c.RimeTraits {
     return traits;
 }
 
+fn loadRimePlugins(allocator: std.mem.Allocator) void {
+    plugin_loop: for (rime_plugins) |plugin| {
+        if (rime_api.*.find_module) |find_module| {
+            if (find_module(plugin.module) != null) continue :plugin_loop;
+        }
+
+        if (tryLoadRimePlugin(plugin.library)) continue :plugin_loop;
+
+        if (cstrEnv("ZIME_RIME_PLUGIN_DIR")) |dir| {
+            if (tryLoadRimePluginFromDir(allocator, dir, plugin.library)) continue :plugin_loop;
+        }
+
+        for (rime_plugin_dirs) |dir| {
+            if (tryLoadRimePluginFromDir(allocator, dir, plugin.library)) continue :plugin_loop;
+        }
+
+        std.log.warn("could not load Rime plugin '{s}'; install the matching librime plugin package or set ZIME_RIME_PLUGIN_DIR", .{
+            std.mem.span(plugin.library),
+        });
+    }
+}
+
+fn tryLoadRimePlugin(library: [*:0]const u8) bool {
+    _ = c.dlerror();
+    const flags = c.RTLD_NOW | c.RTLD_GLOBAL;
+    return c.dlopen(library, flags) != null;
+}
+
+fn tryLoadRimePluginFromDir(
+    allocator: std.mem.Allocator,
+    dir: []const u8,
+    library: [*:0]const u8,
+) bool {
+    const path = std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{
+        dir,
+        std.mem.span(library),
+    }, 0) catch return false;
+    defer allocator.free(path);
+    return tryLoadRimePlugin(path.ptr);
+}
+
 fn rimeStructInit(comptime T: type, value: *T) void {
     value.* = std.mem.zeroes(T);
     value.data_size = @intCast(@sizeOf(T) - @sizeOf(@TypeOf(value.data_size)));
@@ -271,10 +332,6 @@ fn onCreateEngine(
     const allocator = std.heap.c_allocator;
     const state = allocator.create(EngineState) catch return null;
     state.* = .{};
-    state.lookup_table = c.ibus_lookup_table_new(9, 0, gtrue, gfalse);
-    if (state.lookup_table != null) {
-        _ = c.g_object_ref_sink(state.lookup_table);
-    }
     createSession(state);
 
     c.g_object_set_data_full(
@@ -305,10 +362,6 @@ fn onCreateEngine(
 fn destroyEngineState(data: c.gpointer) callconv(.c) void {
     const state: *EngineState = @ptrCast(@alignCast(data));
     destroySession(state);
-    if (state.lookup_table != null) {
-        c.g_object_unref(state.lookup_table);
-        state.lookup_table = null;
-    }
     if (state.surrounding_text) |text| std.heap.c_allocator.free(text);
     if (state.recent_commit_text) |text| std.heap.c_allocator.free(text);
     std.heap.c_allocator.destroy(state);
@@ -806,7 +859,7 @@ fn refreshEngine(engine: ?*c.IBusEngine, state: *EngineState) void {
     }
 
     updatePreedit(engine, &context);
-    updateLookupTable(engine, state.lookup_table, &context);
+    updateLookupTable(engine, &context);
 }
 
 fn commitPendingText(engine: ?*c.IBusEngine, state: *EngineState) void {
@@ -842,16 +895,19 @@ fn updatePreedit(engine: ?*c.IBusEngine, context: *const c.RimeContext) void {
 
 fn updateLookupTable(
     engine: ?*c.IBusEngine,
-    table: ?*c.IBusLookupTable,
     context: *const c.RimeContext,
 ) void {
-    if (table == null or context.menu.num_candidates <= 0) {
+    if (context.menu.num_candidates <= 0) {
         c.ibus_engine_hide_lookup_table(engine);
         return;
     }
 
-    c.ibus_lookup_table_clear(table);
-    c.ibus_lookup_table_set_page_size(table, @intCast(context.menu.page_size));
+    const table = c.ibus_lookup_table_new(@intCast(context.menu.page_size), 0, gtrue, gfalse);
+    if (table == null) {
+        c.ibus_engine_hide_lookup_table(engine);
+        return;
+    }
+    c.ibus_lookup_table_set_orientation(table, c.IBUS_ORIENTATION_VERTICAL);
 
     const candidates = context.menu.candidates;
     const num_candidates: usize = @intCast(context.menu.num_candidates);
@@ -860,18 +916,15 @@ fn updateLookupTable(
         const text = makeCandidateText(candidate.text, candidate.comment);
         if (text != null) {
             c.ibus_lookup_table_append_candidate(table, text);
-            c.g_object_unref(text);
         }
 
         const label = makeCandidateLabel(&context.menu, i);
         if (label != null) {
             c.ibus_lookup_table_set_label(table, @intCast(i), label);
-            c.g_object_unref(label);
         }
     }
 
     c.ibus_lookup_table_set_cursor_pos(table, @intCast(context.menu.highlighted_candidate_index));
-    c.ibus_lookup_table_set_orientation(table, c.IBUS_ORIENTATION_VERTICAL);
     c.ibus_engine_update_lookup_table(engine, table, gtrue);
 }
 

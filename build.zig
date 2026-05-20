@@ -75,6 +75,7 @@ fn configureIbusModule(b: *std.Build, module: *std.Build.Module) void {
     module.linkSystemLibrary("gobject-2.0", .{ .use_pkg_config = .force });
     module.linkSystemLibrary("gio-2.0", .{ .use_pkg_config = .force });
     module.linkSystemLibrary("rime", .{ .use_pkg_config = .force });
+    module.linkSystemLibrary("dl", .{});
 }
 
 fn configureVoiceModule(
